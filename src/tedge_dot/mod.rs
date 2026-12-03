@@ -6,5 +6,6 @@
 
 pub mod connection;
 pub mod library;
+pub mod namespace;
 pub mod points;
 pub mod schema;

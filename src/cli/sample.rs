@@ -57,6 +57,7 @@ pub async fn run(mut args: SampleArgs, cancel: Arc<AtomicBool>) -> Result<()> {
         max_children: args.traversal.max_children,
         retry: args.connection.retry,
         preview_values: false,
+        tree: false,
     });
 
     let engine = Engine::new(

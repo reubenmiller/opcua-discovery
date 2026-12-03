@@ -1463,6 +1463,8 @@ impl App {
                 .parent
                 .filter(|_| node.class == NodeClass::Method)
                 .map(|p| self.arena[p].node_id.to_string()),
+            parent: None,
+            tree_only: false,
         }
     }
 
@@ -2166,6 +2168,7 @@ async fn export_job(
             max_children: tmpl.max_children,
             retry: tmpl.retry,
             preview_values: tmpl.preview_values,
+            tree: false,
         });
         let engine = crate::scanner::Engine::new(
             session.clone(),
@@ -2239,6 +2242,7 @@ async fn collect_job(
             max_children: tmpl.max_children,
             retry: tmpl.retry,
             preview_values: false,
+            tree: false,
         });
         let engine = crate::scanner::Engine::new(
             session.clone(),

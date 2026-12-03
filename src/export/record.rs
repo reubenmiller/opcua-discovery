@@ -50,4 +50,12 @@ pub struct NodeRecord {
     /// Only set for Methods.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_node_id: Option<String>,
+    /// The node this one was browsed from (tree scans only, see
+    /// [`crate::scanner::ScanConfig::tree`]). Not part of the plain exports.
+    #[serde(skip)]
+    pub parent: Option<String>,
+    /// Emitted only to keep the tree connected: the node did not pass the
+    /// filters (tree scans only). Not part of the plain exports.
+    #[serde(skip)]
+    pub tree_only: bool,
 }

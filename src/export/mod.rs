@@ -38,10 +38,10 @@ pub fn write_export(
 ) -> Result<()> {
     records.sort_by(|a, b| a.browse_path.cmp(&b.browse_path));
 
-    if encoding == Encoding::TedgeDot {
-        // Needs the namespace table and merge semantics: see `tedge_dot::library`.
+    if matches!(encoding, Encoding::TedgeDot | Encoding::TedgeDotNamespace) {
+        // Needs the namespace table and the tree: see `tedge_dot`.
         return Err(ScanError::Export(
-            "a tedge-dot point library can only be written by `browse`".into(),
+            "tedge-dot output can only be written by `browse`".into(),
         ));
     }
 
@@ -65,7 +65,7 @@ pub fn write_export(
                 writer.write_all(b"\n")?;
             }
         }
-        Encoding::TedgeDot => unreachable!("handled above"),
+        Encoding::TedgeDot | Encoding::TedgeDotNamespace => unreachable!("handled above"),
         Encoding::Csv => {
             // Serde + skip_serializing_if would yield a variable number of
             // columns per row, which the CSV writer rejects. Emit a fixed set

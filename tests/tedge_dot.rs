@@ -722,3 +722,119 @@ fn interrupted_acquire_exits_with_code_4() {
     let out = child.wait_with_output().expect("wait for acquire");
     assert_eq!(out.status.code(), Some(4));
 }
+
+/// The in-process test server's certificate, as `tedge-dot pki trust` stores
+/// it; `None` against an external server (`OPCUA_TEST_ENDPOINT`).
+fn server_certificate(endpoint: &str) -> Option<Vec<u8>> {
+    let port = endpoint.trim_end_matches('/').rsplit(':').next()?;
+    let pki = std::env::temp_dir().join(format!("opcua-scan-test-pki-{port}"));
+    std::fs::read(pki.join("own/cert.der")).ok()
+}
+
+/// A tedge-dot connector config for an encrypted session whose PKI directory
+/// is `<dir>/pki`, with `certs` in its `trusted/certs`.
+fn config_with_tedge_dot_pki(dir: &Path, endpoint: &str, certs: &[&[u8]]) -> std::path::PathBuf {
+    let trusted = dir.join("pki/trusted/certs");
+    std::fs::create_dir_all(&trusted).unwrap();
+    for (i, cert) in certs.iter().enumerate() {
+        std::fs::write(trusted.join(format!("server-{i}.der")), cert).unwrap();
+    }
+    let config = write_config_with(
+        dir,
+        endpoint,
+        TEST_PASSWORD,
+        r#"security_policy = "Basic256Sha256", security_mode = "sign_and_encrypt""#,
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace("[connection]\n", "[connection]\npki_dir = \"pki\"\n"),
+    )
+    .unwrap();
+    config
+}
+
+/// Connect as the gateway's scan does: `--pki-dir` is the connector's PKI.
+fn connect_with_tedge_dot_pki(dir: &Path, config: &Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_opcua-scan"))
+        .args(["connect", "--tedge-dot-config"])
+        .arg(config)
+        .args(["--device", "plc-7", "--pki-dir"])
+        .arg(dir.join("pki"))
+        .env("RUST_LOG", "error")
+        .output()
+        .expect("run opcua-scan binary")
+}
+
+/// Every file below `dir`, relative to it.
+fn files_below(dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                files.push(path.strip_prefix(dir).unwrap().display().to_string());
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn server_trusted_by_tedge_dot_connects() {
+    let endpoint = common::start();
+    let Some(cert) = server_certificate(&endpoint) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_with_tedge_dot_pki(dir.path(), &endpoint, &[&cert]);
+
+    let out = connect_with_tedge_dot_pki(dir.path(), &config);
+
+    assert_ok(&out);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(TEST_NS));
+    assert_eq!(
+        files_below(&dir.path().join("pki")),
+        ["trusted/certs/server-0.der"],
+        "tedge-dot's PKI directory is only read"
+    );
+}
+
+#[test]
+fn server_untrusted_by_tedge_dot_fails_at_once_with_the_reason() {
+    let endpoint = common::start();
+    let Some(cert) = server_certificate(&endpoint) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_with_tedge_dot_pki(dir.path(), &endpoint, &[]);
+
+    let out = connect_with_tedge_dot_pki(dir.path(), &config);
+
+    assert!(
+        !out.status.success(),
+        "an untrusted server must not connect"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the server certificate is not trusted"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("tedge-dot pki trust"), "{stderr}");
+    // Not a retry until the connect timeout. (No time bound: the client's
+    // keypair is generated per run, which in a debug build takes seconds.)
+    assert!(!stderr.contains("timed out"), "{stderr}");
+    let thumbprint = opcua::crypto::X509::from_der(&cert)
+        .unwrap()
+        .thumbprint()
+        .as_hex_string();
+    assert!(
+        stderr.contains(&thumbprint),
+        "names the certificate: {stderr}"
+    );
+    assert!(files_below(&dir.path().join("pki")).is_empty());
+}

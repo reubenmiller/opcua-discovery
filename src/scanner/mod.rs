@@ -3,7 +3,7 @@
 pub mod engine;
 pub mod stats;
 
-pub use engine::{Engine, ScanConfig};
+pub use engine::{Engine, ScanConfig, Truncation};
 
 use std::str::FromStr;
 

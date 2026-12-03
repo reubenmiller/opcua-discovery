@@ -214,8 +214,51 @@ opcua-scan browse --tedge-dot-config opcua.toml --device plc-7 --tui --library a
 - `[library] type` comes from `--library-type`, else the `--tedge-dot-config` device's `type`.
 - From the connector config only the connection is used, with tedge-dot's rules:
   `allow_deprecated_security` unlocks `Basic128Rsa15`/`Basic256`, and `allow_plaintext_password`
-  is required for an unprotected password. Server-certificate trust stays in opcua-scan's own
-  PKI (`--pki-dir`).
+  is required for an unprotected password.
+- **Certificates:** on a secured endpoint the scan presents the gateway's application
+  certificate (`<pki_dir>/own/certs/cert.der`) and trusts the servers the connector trusts: the
+  certificates in `<pki_dir>/trusted/certs` (tedge-dot's `pki_dir`, default
+  `/var/lib/tedge-dot/opcua/pki`). They are copied into a temporary PKI directory for the
+  session, so tedge-dot's directory is only read. Only pinned certificates count: a server
+  trusted through a CA in `trusted/certs` is not trusted by opcua-scan; trust its certificate
+  itself (`tedge-dot pki trust`). A `--pki-dir` naming another directory replaces this.
+- A server that refuses the session for a reason a retry does not fix (an untrusted certificate
+  on either side, a rejected user) fails the command at once with that reason, and an untrusted
+  server certificate is named with its thumbprint.
+
+### Namespace files
+
+`--output tedge-dot-namespace` writes the scanned tree as a tedge-dot **namespace file**: JSON
+with the server's namespace table, the scan settings and every node, parents first, each with the
+points the library output above would write for it (or why it has none). tedge-dot's OT connectors
+plugin builds point libraries and device points from it in Cumulocity; the format is
+`doc/contract/schemas/namespace-file.schema.json` in tedge-dot (version 1).
+
+```bash
+# Scan plc-7's server with the gateway's settings and write the namespace file
+opcua-scan browse --tedge-dot-config /etc/tedge/plugins/ot/opcua.toml --device plc-7 \
+    --depth unlimited --include "Factory/**" --output tedge-dot-namespace --file plc-7.json
+```
+
+- **Nodes:** `id` and `parent` carry the namespace URI (`nsu=urn:acme;s=Line1`, plain for
+  namespace 0), so the tree does not depend on the server's index order. Each node has its browse
+  and display name, class, and for variables the data type, value rank, access levels,
+  historizing flag, unit (from `EngineeringUnits`) and whether it looks subscribable; `value`
+  only with `--preview-values`.
+- **Points:** `points` holds the point tables of the library output, with `ns=` ids in the file's
+  `namespaces` numbering and ids unique across the file; `skipped` says why a variable or method
+  has none. Properties of a variable (`EngineeringUnits`, `EURange`, ...) are metadata and get
+  no points.
+- **Scope:** without `--type` the file keeps Variables and Methods and the objects above them;
+  `--include`, `--exclude`, `--root`, `--depth` and `--max-children` work as for any browse. A
+  node whose children were not browsed has `truncated`: `depth`, `max_children` or `error`.
+- An empty result is an error and writes nothing; `--file` is replaced only once the file is
+  complete.
+- `--pki-dir` pointed at a populated PKI directory (own certificate, private key, trusted server
+  certificate) is only read: scans work with the directory read-only. An unknown server
+  certificate is still offered to `rejected/`, and `--trust-server` stores it in `trusted/`.
+  With `--tedge-dot-config`, a `--pki-dir` equal to the connector's PKI directory is read the
+  tedge-dot way (see above) and never written.
 
 ### Acquire a tedge-dot device's points
 
@@ -326,7 +369,7 @@ Globs use `/` as the path separator and support `*` (within a segment) and `**`
 | `--page-size <N>` | `200` | References requested per browse call. |
 | `--max-children <N>` | — | Cap children per branch; reports truncation. |
 | `--format <tree\|table\|json>` | `tree` | Human-readable display. |
-| `--output <json\|ndjson\|csv>` | — | Machine-readable export. |
+| `--output <json\|ndjson\|csv\|tedge-dot\|tedge-dot-namespace>` | — | Machine-readable export (`tedge-dot*`: `browse` only). |
 | `--file <FILE>` | stdout | Export destination. |
 | `--preview-values` | off | Read current values for matched variables. |
 | `--watch <DURATION>` | — | Repeat the scan periodically. |

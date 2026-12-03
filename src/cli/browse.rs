@@ -8,13 +8,16 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use tokio::sync::mpsc;
 use tracing::info;
 
-use crate::cli::{ConnectionArgs, Encoding, FilterArgs, OutputArgs, TraversalArgs};
+use crate::cli::{
+    ConnectionArgs, Depth, Encoding, FilterArgs, NodeClassArg, OutputArgs, TraversalArgs,
+};
 use crate::error::Result;
 use crate::export::{NodeRecord, render_display, write_export};
 use crate::filters::FilterSet;
 use crate::opcua::{Connection, NamespaceTable};
 use crate::scanner::{Engine, ScanConfig, resolve_root};
 use crate::subscription;
+use crate::tedge_dot::namespace::{RootNode, ServerBlock};
 
 /// Arguments for the `browse` command.
 #[derive(Debug, Args)]
@@ -64,6 +67,13 @@ pub async fn run(mut args: BrowseArgs, cancel: Arc<AtomicBool>) -> Result<()> {
         cfg.connection.apply_to(&mut args.connection)?;
         acquire_cfg = Some(cfg);
         source_config = Some(path);
+    }
+
+    let namespace_file = args.output.output == Some(Encoding::TedgeDotNamespace);
+    if namespace_file && args.filters.node_class.is_empty() {
+        // Points come from Variables and Methods; the objects above them are
+        // kept by the tree scan.
+        args.filters.node_class = vec![NodeClassArg::Variable, NodeClassArg::Method];
     }
 
     let conn = Connection::connect(&args.connection).await?;
@@ -148,7 +158,21 @@ pub async fn run(mut args: BrowseArgs, cancel: Arc<AtomicBool>) -> Result<()> {
         max_children: args.traversal.max_children,
         retry: args.connection.retry,
         preview_values: args.output.preview_values,
+        tree: namespace_file,
     });
+
+    // The namespace file's `server` block; the server's own description is
+    // best effort (a server may not answer GetEndpoints on the session's URL).
+    let server = if namespace_file {
+        let info = conn.server_info().await.ok();
+        ServerBlock {
+            endpoint: conn.endpoint().to_string(),
+            application_uri: info.as_ref().map(|i| i.application_uri.clone()),
+            product_name: info.map(|i| i.application_name),
+        }
+    } else {
+        ServerBlock::default()
+    };
 
     // Watch mode repeats the scan periodically until interrupted.
     loop {
@@ -158,6 +182,7 @@ pub async fn run(mut args: BrowseArgs, cancel: Arc<AtomicBool>) -> Result<()> {
             &filters,
             &namespaces,
             &args,
+            &server,
             cancel.clone(),
         )
         .await?;
@@ -225,6 +250,7 @@ async fn scan_once(
     filters: &Arc<FilterSet>,
     namespaces: &Arc<NamespaceTable>,
     args: &BrowseArgs,
+    server: &ServerBlock,
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     let engine = Engine::new(
@@ -235,6 +261,7 @@ async fn scan_once(
         cancel.clone(),
     );
     let stats = engine.stats();
+    let truncations = engine.truncations();
 
     // Channel for streaming matched records.
     let (tx, mut rx) = mpsc::channel::<NodeRecord>(1024);
@@ -270,6 +297,18 @@ async fn scan_once(
     // Render or export.
     if args.output.output == Some(Encoding::TedgeDot) {
         write_library(session, &records, namespaces, args).await?;
+    } else if args.output.output == Some(Encoding::TedgeDotNamespace) {
+        let truncations = truncations.lock().unwrap().clone();
+        write_namespace(
+            session,
+            records,
+            namespaces,
+            args,
+            config,
+            server,
+            &truncations,
+        )
+        .await?;
     } else if let Some(encoding) = args.output.output {
         write_export(&mut records, encoding, args.output.file.as_deref())?;
     } else {
@@ -364,6 +403,154 @@ async fn write_library(
         None => print!("{}", outcome.text),
     }
     Ok(())
+}
+
+/// Write a tree scan as a tedge-dot namespace file to `--file` or stdout.
+/// Nothing is written unless the whole file could be built.
+async fn write_namespace(
+    session: &opcua::client::Session,
+    records: Vec<NodeRecord>,
+    namespaces: &NamespaceTable,
+    args: &BrowseArgs,
+    config: &ScanConfig,
+    server: &ServerBlock,
+    truncations: &std::collections::HashMap<opcua::types::NodeId, crate::scanner::Truncation>,
+) -> Result<()> {
+    use crate::error::ScanError;
+    use crate::tedge_dot::namespace;
+
+    let root_id = config.root.to_string();
+    let mut nodes = namespace::select(records, &root_id);
+    if nodes.is_empty() {
+        return Err(ScanError::Export(format!(
+            "the scan found no node below {root_id}; nothing written"
+        )));
+    }
+
+    // Units from the variables' EngineeringUnits properties.
+    let units = namespace::unit_properties(&nodes);
+    if !units.is_empty() {
+        let ids: Vec<_> = units.iter().map(|(_, id)| id.clone()).collect();
+        if let Ok(values) = crate::opcua::value::read_data_values(session, &ids).await {
+            for ((var, _), dv) in units.iter().zip(values.iter()) {
+                if let Some(label) = crate::opcua::value::eu_label_from_data_value(dv) {
+                    nodes[*var].engineering_units = Some(label);
+                }
+            }
+        }
+    }
+
+    let root_attrs =
+        crate::opcua::attributes::read_node_attributes(session, std::slice::from_ref(&config.root))
+            .await
+            .ok()
+            .and_then(|a| a.into_iter().next())
+            .unwrap_or_default();
+    let root = RootNode {
+        node_id: config.root.clone(),
+        browse_name: root_attrs.browse_name.unwrap_or_else(|| root_id.clone()),
+        display_name: root_attrs.display_name.unwrap_or_else(|| root_id.clone()),
+        node_class: root_attrs
+            .node_class
+            .map(crate::opcua::node_class_name)
+            .unwrap_or("Object")
+            .to_string(),
+    };
+
+    let schema = crate::tedge_dot::schema::discover(session, &nodes).await;
+    let file = namespace::build(
+        server,
+        namespaces,
+        scan_block(args, config, namespaces),
+        &root,
+        &nodes,
+        truncations,
+        &schema,
+    );
+    let mut text = serde_json::to_string(&file).map_err(|e| ScanError::Export(e.to_string()))?;
+    text.push('\n');
+    match args.output.file.as_deref() {
+        Some(path) => {
+            // Write next to the target, then rename: a reader never sees half a file.
+            let tmp = path.with_extension("partial");
+            std::fs::write(&tmp, &text)?;
+            std::fs::rename(&tmp, path)?;
+            let points = file["nodes"]
+                .as_array()
+                .map(|n| {
+                    n.iter()
+                        .filter_map(|n| n["points"].as_array())
+                        .map(Vec::len)
+                        .sum::<usize>()
+                })
+                .unwrap_or(0);
+            eprintln!(
+                "tedge-dot namespace file {}: {} node(s), {} proposed point(s)",
+                path.display(),
+                nodes.len() + 1,
+                points
+            );
+        }
+        None => print!("{text}"),
+    }
+    Ok(())
+}
+
+/// The namespace file's `scan` block.
+fn scan_block(
+    args: &BrowseArgs,
+    config: &ScanConfig,
+    namespaces: &NamespaceTable,
+) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    let mut scan = serde_json::Map::new();
+    let now = humantime::format_rfc3339_seconds(std::time::SystemTime::now());
+    scan.insert("time".into(), now.to_string().into());
+    scan.insert("tool".into(), "opcua-scan".into());
+    scan.insert("tool_version".into(), env!("CARGO_PKG_VERSION").into());
+    scan.insert(
+        "root".into(),
+        crate::tedge_dot::namespace::portable_id(&config.root.to_string(), namespaces).into(),
+    );
+    scan.insert(
+        "depth".into(),
+        match config.depth {
+            Depth::Limited(n) => n.into(),
+            Depth::Unlimited => "unlimited".into(),
+        },
+    );
+    if !args.filters.include.is_empty() {
+        scan.insert("include".into(), args.filters.include.clone().into());
+    }
+    if !args.filters.exclude.is_empty() {
+        scan.insert("exclude".into(), args.filters.exclude.clone().into());
+    }
+    let types: Vec<Value> = args
+        .filters
+        .node_class
+        .iter()
+        .map(|c| format!("{c:?}").into())
+        .collect();
+    scan.insert("types".into(), Value::Array(types));
+    if let Some(max) = config.max_children {
+        scan.insert("max_children".into(), max.into());
+    }
+    scan.insert("preview_values".into(), config.preview_values.into());
+    if let Some(device) = &args.connection.device {
+        scan.insert("device".into(), device.clone().into());
+    }
+    if let Some(stem) = args
+        .connection
+        .tedge_dot_config
+        .as_deref()
+        .and_then(|p| p.file_stem())
+    {
+        scan.insert(
+            "connector_file".into(),
+            stem.to_string_lossy().into_owned().into(),
+        );
+    }
+    scan
 }
 
 /// Create a spinner progress bar, but only when stderr is an interactive

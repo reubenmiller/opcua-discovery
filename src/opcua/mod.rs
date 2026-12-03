@@ -10,6 +10,7 @@ pub mod browse;
 pub mod client;
 pub mod history;
 pub mod namespaces;
+pub mod pki;
 pub mod value;
 
 pub use client::Connection;

@@ -288,6 +288,7 @@ async fn resolve_filtered(
         max_children: None,
         retry: config.connection.retry.unwrap_or(3),
         preview_values: false,
+        tree: false,
     });
 
     let engine = Engine::new(

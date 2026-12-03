@@ -255,6 +255,85 @@ pub fn node_ids(text: &str, server: &NamespaceTable) -> Result<HashSet<String>, 
 }
 
 // ---------------------------------------------------------------------------
+// Proposed points (namespace file)
+
+/// What a namespace file proposes for one record.
+pub type Proposal = Option<Result<Vec<serde_json::Value>, String>>;
+
+/// The points proposed for each of `records`, for a namespace file: `None` for
+/// a record that is neither a Variable nor a Method, else its point tables as
+/// JSON (node ids in the server's numbering) or the reason it has none. The
+/// tables and ids are the ones a new library of all `records` would get.
+pub fn propose(records: &[NodeRecord], schema: &Schema) -> Vec<Proposal> {
+    let mut out: Vec<Proposal> = vec![None; records.len()];
+    let mut all: Vec<(usize, Candidate)> = Vec::new();
+    for (i, r) in records.iter().enumerate() {
+        let mut fields_skipped = Vec::new();
+        let mapped = match r.node_class.as_str() {
+            "Variable" if r.datatype.as_deref() == Some(ARGUMENT_TYPE) => {
+                Err("method argument description, not a value".to_string())
+            }
+            "Variable" => map_variable(r, schema, &mut fields_skipped),
+            "Method" => map_method(r, schema).map(|c| vec![c]),
+            _ => continue,
+        };
+        match mapped {
+            Ok(cs) => all.extend(cs.into_iter().map(|c| (i, c))),
+            Err(reason) => out[i] = Some(Err(reason)),
+        }
+    }
+    // The library writer's id order: by browse path (stable, so fields keep
+    // their definition order).
+    all.sort_by(|a, b| a.1.browse_path.cmp(&b.1.browse_path));
+    let candidates: Vec<Candidate> = all.iter().map(|(_, c)| c.clone()).collect();
+    let ids = assign_ids(&candidates, &HashSet::new());
+    for ((i, c), id) in all.iter().zip(ids) {
+        let table = render_point(c, &id, &mut |n: &NodeId| n.to_string());
+        if let Ok(points) = out[*i].get_or_insert_with(|| Ok(Vec::new())) {
+            points.push(table_json(table.iter()));
+        }
+    }
+    out
+}
+
+/// A TOML table as a JSON object.
+fn table_json<'a>(entries: impl Iterator<Item = (&'a str, &'a Item)>) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (key, item) in entries {
+        let value = match item {
+            Item::None => continue,
+            Item::Value(v) => value_json(v),
+            Item::Table(t) => table_json(t.iter()),
+            Item::ArrayOfTables(a) => {
+                serde_json::Value::Array(a.iter().map(|t| table_json(t.iter())).collect())
+            }
+        };
+        map.insert(key.to_string(), value);
+    }
+    serde_json::Value::Object(map)
+}
+
+/// A TOML value as JSON.
+fn value_json(v: &Value) -> serde_json::Value {
+    use serde_json::Value as J;
+    match v {
+        Value::String(s) => J::String(s.value().clone()),
+        Value::Integer(i) => J::from(*i.value()),
+        Value::Float(f) => J::from(*f.value()),
+        Value::Boolean(b) => J::Bool(*b.value()),
+        Value::Datetime(d) => J::String(d.value().to_string()),
+        Value::Array(a) => J::Array(a.iter().map(value_json).collect()),
+        Value::InlineTable(t) => {
+            let mut map = serde_json::Map::new();
+            for (key, value) in t.iter() {
+                map.insert(key.to_string(), value_json(value));
+            }
+            J::Object(map)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Record → points
 
 /// Split records into point candidates and skipped Variables, fields and
@@ -883,6 +962,8 @@ mod tests {
             engineering_units: None,
             description: None,
             parent_node_id: None,
+            parent: None,
+            tree_only: false,
         }
     }
 

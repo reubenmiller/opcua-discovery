@@ -345,6 +345,7 @@ async fn run_scan(
         max_children: params.max_children,
         retry: config.connection.retry.unwrap_or(3),
         preview_values: params.preview_values,
+        tree: false,
     });
 
     let engine = Engine::new(

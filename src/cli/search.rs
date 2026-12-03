@@ -64,6 +64,7 @@ pub async fn run(args: SearchArgs, cancel: Arc<AtomicBool>) -> Result<()> {
         max_children: args.traversal.max_children,
         retry: args.connection.retry,
         preview_values: args.output.preview_values,
+        tree: false,
     });
 
     let engine = Engine::new(session.clone(), config, filters, namespaces.clone(), cancel);

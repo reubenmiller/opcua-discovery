@@ -1,0 +1,891 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://thin-edge.io/ot-connector/config.schema.json",
+  "title": "OT Connector Configuration",
+  "description": "TOML configuration for a tedge-dot instance, expressed as JSON Schema. Protocol-specific objects (connection, device.protocol_address, point.address) are validated by each connector's own schema.",
+  "type": "object",
+  "required": [
+    "connector"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "connector": {
+      "type": "object",
+      "required": [
+        "protocol"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "minLength": 1
+        },
+        "service_name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Connector service name; defaults to 'tedge-dot-<protocol>'. It addresses the connector's management commands (te/device/main/service/<service>/ot/cmd/<verb>/<id>), so it must be unique on the broker and cannot be changed by set-config."
+        },
+        "poll_interval": {
+          "$ref": "#/$defs/duration",
+          "default": "2s"
+        },
+        "sampling_interval": {
+          "$ref": "#/$defs/duration",
+          "description": "How often the source samples a point delivered by push (§3.1), e.g. an OPC UA monitored item's sampling interval. Resolved point, then device, then connector; with none set, the point's effective poll_interval. An explicit sampling_interval at any level wins over every poll_interval. Polled points ignore it. \"0\" asks for the source's fastest rate."
+        },
+        "operation_timeout": {
+          "type": "string",
+          "default": "30s",
+          "description": "Upper bound on a single protocol-module call (read batch, write, connect, subscribe). A module that never returns — what a half-open socket produces: no answer, no error, no reset — would otherwise block the connector's loop forever, stopping samples, health and link status with nothing logged. The runtime turns the bound into an ordinary transport error, so the usual degraded-link and reconnect handling applies."
+        },
+        "stall_timeout": {
+          "type": "string",
+          "default": "120s",
+          "description": "How long the connector's loop may make no progress before it is treated as wedged and restarted (the supervisor cancels and re-runs it; the MQTT last will marks the service down). Must exceed operation_timeout; \"0\" disables the watchdog."
+        },
+        "log_level": {
+          "enum": [
+            "error",
+            "warn",
+            "info",
+            "debug",
+            "trace"
+          ],
+          "default": "info"
+        },
+        "point_library_path": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Directories searched for the point libraries devices name in points_from (§3.4), most specific first. REPLACES the default path (/etc/tedge/plugins/ot/points.d then /usr/share/tedge-dot/points.d), so it must name at least one directory; omit the key to use the default. Relative entries resolve against this configuration file's own directory.",
+          "minItems": 1
+        },
+        "report": {
+          "$ref": "#/$defs/report",
+          "description": "Default reporting policy for every point of this connector (§5.3)."
+        },
+        "output": {
+          "enum": [
+            "single",
+            "group",
+            "samples",
+            "measurements"
+          ],
+          "default": "single",
+          "description": "What readings are published as (§5.5): single, one sample envelope each that the ot-measurement flow turns into one measurement (default); or group, thin-edge measurements with many series each, published by the runtime, with samples only for the points flows read. samples and measurements are the deprecated names of single and group."
+        },
+        "measurement": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Measurement naming in grouped output (§5.5), as the ot-measurement flow's parameters of the same names. A device's measurement table and a point's meta.measurement win over these, key by key.",
+          "properties": {
+            "type": {
+              "type": "string",
+              "description": "The measurement type (the topic te/device/<device>///m/<type>) of every point without its own; default: the point_separator prefix, else the protocol id."
+            },
+            "fragment": {
+              "type": "string",
+              "description": "The fragment of every point without its own; default: the point_separator prefix, else the type."
+            },
+            "series": {
+              "type": "string",
+              "description": "The series of every point without its own; default: the point_separator suffix, else the point id."
+            },
+            "group": {
+              "type": "string",
+              "deprecated": true,
+              "description": "Deprecated: the type and the fragment together, where type or fragment is not set."
+            },
+            "point_separator": {
+              "type": "string",
+              "description": "Split a point id containing it into <prefix><sep><suffix>: the prefix names the type and the fragment, the suffix the series, for points without their own."
+            },
+            "include_boolean": {
+              "type": "boolean",
+              "default": true,
+              "description": "Publish booleans as 1 and 0; false leaves them out."
+            }
+          }
+        },
+        "grouping": {
+          "$ref": "#/$defs/grouping",
+          "description": "Default grouping policy in grouped output for every point of this connector (§5.5)."
+        },
+        "batch": {
+          "$ref": "#/$defs/batch",
+          "description": "Deprecated name of grouping."
+        },
+        "max_inflight": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4,
+          "description": "Requests in flight to one endpoint, unless a device sets its own (§5.6)."
+        },
+        "max_inflight_total": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 32,
+          "description": "Requests in flight across all endpoints (§5.6)."
+        }
+      }
+    },
+    "mqtt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string",
+          "default": "127.0.0.1"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 1883
+        }
+      }
+    },
+    "connection": {
+      "type": "object",
+      "description": "Protocol-specific shared connection defaults. Shape defined by the connector spec."
+    },
+    "device": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/device"
+      }
+    }
+  },
+  "$defs": {
+    "duration": {
+      "type": "string",
+      "pattern": "^[0-9]+(ms|s|m|h)$",
+      "description": "Duration string, e.g. '500ms', '2s', '5m'."
+    },
+    "report": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Reporting policy (report by exception, contract §5.3), applied by the SDK runtime. Merged key by key: [connector] report, then the device's, then the point's in a point library, then the point's in the configuration. A duration of \"0\", on_change = false and deadband = 0 switch an inherited setting off.",
+      "properties": {
+        "on_change": {
+          "type": "boolean",
+          "description": "Publish only when the value differs from the last published one."
+        },
+        "deadband": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9]+(\\.[0-9]+)?%$"
+            }
+          ],
+          "description": "Minimum change from the last published value needed to publish: an absolute amount in the point's (transformed) units, or \"<p>%\" of the last published value's magnitude. Implies on_change; numeric values only."
+        },
+        "min_interval": {
+          "$ref": "#/$defs/report_duration",
+          "description": "Publish at most once per interval; a change arriving sooner is held and published when the interval ends."
+        },
+        "max_interval": {
+          "$ref": "#/$defs/report_duration",
+          "description": "Heartbeat: publish the next fresh reading once this long has passed since the last publish, even if unchanged. Pushed points are read on demand; points that cannot be read on demand (traps, CAN frames) get none. Must exceed min_interval when both are set in the same table."
+        },
+        "debounce": {
+          "$ref": "#/$defs/report_duration",
+          "description": "Publish a changed value only once it has stayed the same (within the deadband, if set) for this long. Implies on_change."
+        }
+      },
+      "examples": [
+        {
+          "on_change": true
+        },
+        {
+          "deadband": 0.5,
+          "min_interval": "10s"
+        },
+        {
+          "deadband": "2%"
+        },
+        {
+          "max_interval": "30m"
+        }
+      ]
+    },
+    "report_duration": {
+      "type": "string",
+      "pattern": "^([0-9]+ms|[0-9]+(\\.[0-9]+)?(s|m|h)?)$",
+      "description": "Duration string, e.g. '500ms', '10s', '30m'; \"0\" disables the setting."
+    },
+    "grouping": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Grouping policy in grouped output (contract §5.5): which series share a measurement message, and with which time. Applied by the SDK runtime. Merged key by key: [connector] grouping, then the device's, then the point's in a point library, then the point's in the configuration. A table that sets by may only set that policy's duration; one inherited from a level that chose another policy is ignored.",
+      "properties": {
+        "by": {
+          "enum": [
+            "time",
+            "frame",
+            "sample"
+          ],
+          "default": "time",
+          "description": "time: readings sharing a millisecond timestamp share a message (lossless, no time moved). frame: readings within `window` are published as layers when the window ends, each stamped with its first reading's time (lossless, a time moves by less than the window). sample: every `every`, one series per point holding a good value, stamped with the sample time (lossy by design). A table that sets `aggregate` without `by` chooses sample."
+        },
+        "window": {
+          "$ref": "#/$defs/duration",
+          "description": "The frame's length, 1ms to 60s; required with by = \"frame\"."
+        },
+        "every": {
+          "$ref": "#/$defs/duration",
+          "description": "The sample period, 100ms to 1h; required with by = \"sample\"."
+        },
+        "aggregate": {
+          "description": "With by = \"sample\": what each period publishes, over the point's good time on the device clock. mean is time-weighted; min and max include the value held at the start of the period; last is the value held at the sample time. A string keeps the series name; a list publishes `<series>_<aggregate>` for each. Refused with a report policy.",
+          "oneOf": [
+            { "$ref": "#/$defs/aggregate" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/aggregate" }
+            }
+          ]
+        }
+      },
+      "examples": [
+        {
+          "by": "frame",
+          "window": "100ms"
+        },
+        {
+          "by": "sample",
+          "every": "1s"
+        },
+        {
+          "aggregate": [
+            "mean",
+            "max"
+          ],
+          "every": "1s"
+        }
+      ]
+    },
+    "batch": {
+      "type": "object",
+      "additionalProperties": false,
+      "deprecated": true,
+      "description": "Deprecated name of grouping (contract §5.5), with group_by in place of by. Read as grouping; a level that sets both is refused.",
+      "properties": {
+        "group_by": {
+          "enum": [
+            "time",
+            "frame",
+            "sample"
+          ]
+        },
+        "window": { "$ref": "#/$defs/duration" },
+        "every": { "$ref": "#/$defs/duration" },
+        "aggregate": {
+          "oneOf": [
+            { "$ref": "#/$defs/aggregate" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/aggregate" }
+            }
+          ]
+        }
+      }
+    },
+    "device_measurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A device's measurement naming in grouped output (§5.5).",
+      "properties": {
+        "type": { "type": "string", "description": "The measurement type of this device's points without their own." },
+        "fragment": { "type": "string", "description": "The fragment of this device's points without their own." },
+        "series": { "type": "string", "description": "The series of this device's points without their own." },
+        "group": { "type": "string", "deprecated": true, "description": "Deprecated: the type and the fragment together, where type or fragment is not set." }
+      }
+    },
+    "aggregate": {
+      "enum": [
+        "mean",
+        "min",
+        "max",
+        "last"
+      ]
+    },
+    "disabled_device": {
+      "description": "A device switched off with enabled = false (§3.3). The connector reads nothing but its name and the names of its keys, so this schema requires nothing more of it; fields it does carry are still checked for shape.",
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "const": false
+        }
+      }
+    },
+    "device": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The device type this instance is one of (§3.1): what its point list describes, not where it is. Inherited from the first point library named in points_from that declares a [library] type (§3.4) when absent here. It qualifies the device's parameter set names (§5.2), which are tenant-wide identifiers in the cloud, and is echoed in every sample and on the link status."
+        },
+        "protocol_address": {
+          "type": "object",
+          "description": "Protocol-specific device address. Shape defined by the connector spec."
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "false takes the device out of the configuration (§3.3): it is not connected, polled, described or answered for, and nothing else about it is read — not even its point libraries. The definition stays in the file (and a management command can switch it back on); its name still counts for uniqueness."
+        },
+        "poll_interval": {
+          "$ref": "#/$defs/duration"
+        },
+        "sampling_interval": {
+          "$ref": "#/$defs/duration",
+          "description": "How often the source samples a point delivered by push (§3.1), e.g. an OPC UA monitored item's sampling interval. Resolved point, then device, then connector; with none set, the point's effective poll_interval. An explicit sampling_interval at any level wins over every poll_interval. Polled points ignore it. \"0\" asks for the source's fastest rate."
+        },
+        "default_mode": {
+          "enum": [
+            "raw",
+            "typed"
+          ]
+        },
+        "points_from": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Point libraries this device inherits its points from, in order (§3.4). An entry containing '/' or ending in '.toml' is a path (relative ones resolve against this configuration file's directory); anything else is a name, resolved as <dir>/<protocol>/<name>.toml along the library search path. Libraries are applied in order and then the device's own inline points, with a repeated id patching what came before: meta and transform merge key by key, every other field replaces."
+        },
+        "point": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/point"
+          }
+        },
+        "report": {
+          "$ref": "#/$defs/report",
+          "description": "Default reporting policy for this device's points (§5.3); merged over [connector] report."
+        },
+        "measurement": {
+          "$ref": "#/$defs/device_measurement",
+          "description": "Measurement naming for this device's points in grouped output (§5.5): between the points' meta.measurement and [connector] measurement."
+        },
+        "grouping": {
+          "$ref": "#/$defs/grouping",
+          "description": "Default grouping policy in grouped output for this device's points (§5.5)."
+        },
+        "batch": {
+          "$ref": "#/$defs/batch",
+          "description": "Deprecated name of grouping."
+        },
+        "max_inflight": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4,
+          "description": "Requests in flight to this device's endpoint (§5.6); devices sharing an endpoint use the smallest value among them."
+        }
+      },
+      "allOf": [
+        {
+          "description": "A disabled device (enabled = false) is not loaded, so nothing but its name is required of it (§3.3); every other device needs an address.",
+          "if": {
+            "not": {
+              "$ref": "#/$defs/disabled_device"
+            }
+          },
+          "then": {
+            "required": [
+              "protocol_address"
+            ]
+          }
+        },
+        {
+          "description": "Without a points_from reference there is nothing for a point to inherit from, so every inline point must be complete (§3.4). With one, a point may be a patch and the connector applies these rules to the resolved point instead — which a static schema cannot check, since it would have to read the referenced files. A disabled device is not loaded (§3.3), so its points are not checked either.",
+          "if": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "points_from"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/disabled_device"
+                }
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "point": {
+                "items": {
+                  "description": "A disabled point (enabled = false) is left out of the device (§3.3), so it need not be complete.",
+                  "if": {
+                    "required": [
+                      "enabled"
+                    ],
+                    "properties": {
+                      "enabled": {
+                        "const": false
+                      }
+                    }
+                  },
+                  "else": {
+                    "$ref": "#/$defs/complete_point"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "point": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "$comment": "A call_method point is not a value (§3.1): the fields that describe a value or how it is read do not apply. Both loaders refuse them with '<field> does not apply to a call_method point'.",
+          "if": { "required": ["access"], "properties": { "access": { "const": "call_method" } } },
+          "then": {
+            "properties": {
+              "mode": false, "datatype": false, "endianness": false, "word_order": false,
+              "transform": false, "map": false, "poll_interval": false, "sampling_interval": false,
+              "subscribe": false, "report": false, "grouping": false, "sample": false,
+              "meta": { "properties": { "parameter": false } }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "enum": [
+            "raw",
+            "typed"
+          ]
+        },
+        "datatype": {
+          "enum": [
+            "bool",
+            "int8",
+            "uint8",
+            "int16",
+            "uint16",
+            "int32",
+            "uint32",
+            "int64",
+            "uint64",
+            "float32",
+            "float64",
+            "string",
+            "bytes"
+          ]
+        },
+        "endianness": {
+          "enum": [
+            "big",
+            "little"
+          ],
+          "default": "big"
+        },
+        "word_order": {
+          "enum": [
+            "big",
+            "little"
+          ],
+          "default": "big"
+        },
+        "poll_interval": {
+          "$ref": "#/$defs/duration"
+        },
+        "sampling_interval": {
+          "$ref": "#/$defs/duration",
+          "description": "How often the source samples a point delivered by push (§3.1), e.g. an OPC UA monitored item's sampling interval. Resolved point, then device, then connector; with none set, the point's effective poll_interval. An explicit sampling_interval at any level wins over every poll_interval. Polled points ignore it. \"0\" asks for the source's fastest rate."
+        },
+        "access": {
+          "enum": [
+            "read",
+            "write",
+            "read_write",
+            "call_method"
+          ],
+          "default": "read",
+          "description": "What the connector may do with the point (§3.1): read it, write it, both, or call it with the call-method verb (§6.6). Points that cannot be read (write, call_method) are never polled, subscribed or sampled."
+        },
+        "unit": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "description": "Short human-readable label for this signal, for wherever a name is displayed instead of the id — which is a topic segment and a parameter-set key, so it stays a plain identifier. Feeds a parameter's DTM title and the capability descriptor's point_labels (§7). Not echoed per sample."
+        },
+        "description": {
+          "type": "string",
+          "description": "Longer human-readable explanation of the signal. Feeds a parameter's DTM description and the capability descriptor's point_labels (§7). Not echoed per sample; meta.parameter.description overrides it for the parameter UI."
+        },
+        "address": {
+          "type": "object",
+          "description": "Protocol-specific point address. Shape defined by the connector spec."
+        },
+        "transform": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Linear engineering transform applied by the connector after decode: (value * multiplier * 10^decimal_shift / divisor) + offset.",
+          "properties": {
+            "multiplier": {
+              "type": "number",
+              "default": 1
+            },
+            "divisor": {
+              "type": "number",
+              "default": 1
+            },
+            "decimal_shift": {
+              "type": "integer",
+              "default": 0
+            },
+            "offset": {
+              "type": "number",
+              "default": 0
+            }
+          }
+        },
+        "report": {
+          "$ref": "#/$defs/report",
+          "description": "This point's reporting policy (§5.3); merged over the device's and [connector]'s report."
+        },
+        "grouping": {
+          "$ref": "#/$defs/grouping",
+          "description": "This point's grouping policy in grouped output (§5.5); merged over the device's and [connector]'s grouping."
+        },
+        "batch": {
+          "$ref": "#/$defs/batch",
+          "description": "Deprecated name of grouping."
+        },
+        "map": {
+          "$ref": "#/$defs/map",
+          "description": "This point's value map (§4.3): state codes to labels, ranges with a catch-all, numeric text to numbers. The samples carry the mapped value (and the unmapped one as source_value); writes carry it too and are mapped back."
+        },
+        "meta": {
+          "type": "object",
+          "description": "Free-form signal metadata, echoed verbatim as 'meta' in every sample envelope for this point. Never interpreted by the connector; flows read it for per-signal behaviour (measurement naming, alarms, events, parameters) and consumers may carry arbitrary descriptive fields. Reporting behaviour (on change, deadband, rate limit, heartbeat) belongs in 'report', not here."
+        },
+        "subscribe": {
+          "type": "boolean",
+          "default": true,
+          "description": "Set false to keep this point on the polling schedule even when the connector supports push delivery (subscriptions)."
+        },
+        "sample": {
+          "type": "boolean",
+          "description": "In grouped output (§5.5): true keeps publishing this point's samples for a consumer other than the flows; false publishes none even when a flow would read them. Unset, the runtime decides (alarm, event and parameter points, and writable points, keep their samples)."
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "false leaves the point out of the device (§3.3): it is not read, subscribed, written or described. Applied to the resolved point (§3.4), so an inline { id, enabled = false } switches off a point a library supplies, and a later definition can switch it back on. A disabled point need not be complete, but what it declares is still checked for shape."
+        }
+      },
+      "description": "A point definition. When the device inherits points from a library (§3.4) this may be a patch of one: only `id` is required, and any field it omits keeps the inherited value. A device that inherits nothing must define every point completely, which $defs/complete_point states."
+    },
+    "complete_point": {
+      "description": "The completeness rules a point must satisfy when nothing supplies its missing fields: a full address, and a datatype whenever the mode is typed (§3.3).",
+      "required": [
+        "id",
+        "address"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "typed"
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "then": {
+            "required": [
+              "datatype"
+            ]
+          }
+        }
+      ]
+    },
+    "map": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Value map (contract §4.3), applied by the SDK runtime after `transform` on reads and reversed before the inverse transform on writes. The first matching case wins; an unmatched value takes `default`, else the `as` conversion, else the sample is bad. Every output (each `to`, `default`, the `as` type) is of one type, the sample's value_repr. A later definition (§3.4) replaces the whole map; an empty table removes it. Not allowed on raw-mode or bytes points.",
+      "properties": {
+        "cases": {
+          "type": "array",
+          "description": "Ordered cases; the first that matches gives the output.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "to"
+            ],
+            "properties": {
+              "eq": {
+                "description": "Match a value equal to this one, or to any entry of a list (no type coercion: a number matches numbers only). A write of `to` sends this value (a list's first entry).",
+                "oneOf": [
+                  {
+                    "type": [
+                      "number",
+                      "string",
+                      "boolean"
+                    ]
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": [
+                        "number",
+                        "string",
+                        "boolean"
+                      ]
+                    }
+                  }
+                ]
+              },
+              "min": {
+                "type": "number",
+                "description": "Inclusive lower bound of a numeric range; omit for an open range."
+              },
+              "max": {
+                "type": "number",
+                "description": "Inclusive upper bound of a numeric range; omit for an open range."
+              },
+              "to": {
+                "type": [
+                  "number",
+                  "string",
+                  "boolean"
+                ],
+                "description": "The output for a matching value."
+              },
+              "write": {
+                "type": "number",
+                "description": "Range cases only: the device value a write of `to` sends, within the range. Without it the range's output is read-only."
+              }
+            },
+            "oneOf": [
+              {
+                "required": [
+                  "eq"
+                ],
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "min"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "max"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "write"
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "anyOf": [
+                  {
+                    "required": [
+                      "min"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "max"
+                    ]
+                  }
+                ],
+                "not": {
+                  "required": [
+                    "eq"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "default": {
+          "type": [
+            "number",
+            "string",
+            "boolean"
+          ],
+          "description": "Catch-all output for a value no case matches. Never writable."
+        },
+        "as": {
+          "enum": [
+            "number",
+            "string",
+            "bool"
+          ],
+          "description": "Convert a value no case matches to this type (numeric text to a number, a number to its shortest text, ...); reversed on writes. Cannot be combined with `default`."
+        }
+      },
+      "not": {
+        "required": [
+          "default",
+          "as"
+        ]
+      },
+      "examples": [
+        {
+          "cases": [
+            {
+              "eq": 0,
+              "to": "stopped"
+            },
+            {
+              "eq": [
+                1,
+                5
+              ],
+              "to": "running"
+            },
+            {
+              "min": 10,
+              "max": 19,
+              "to": "warning"
+            },
+            {
+              "min": 20,
+              "to": "fault",
+              "write": 20
+            }
+          ],
+          "default": "unknown"
+        },
+        {
+          "as": "number"
+        }
+      ]
+    }
+  },
+  "examples": [
+    {
+      "connector": {
+        "protocol": "modbus",
+        "poll_interval": "2s",
+        "log_level": "info"
+      },
+      "mqtt": {
+        "host": "127.0.0.1",
+        "port": 1883
+      },
+      "connection": {
+        "serial": {
+          "baudrate": 9600,
+          "parity": "N",
+          "stopbits": 2,
+          "databits": 8
+        }
+      },
+      "device": [
+        {
+          "name": "plc-1",
+          "type": "acme-meter-v2",
+          "protocol_address": {
+            "transport": "tcp",
+            "host": "192.168.0.10",
+            "port": 502,
+            "unit_id": 1
+          },
+          "default_mode": "typed",
+          "point": [
+            {
+              "id": "boiler_temp_raw",
+              "mode": "typed",
+              "datatype": "float32",
+              "endianness": "big",
+              "word_order": "big",
+              "access": "read",
+              "address": {
+                "table": "holding",
+                "address": 7,
+                "count": 2
+              },
+              "unit": "°C",
+              "meta": {
+                "on_change": true,
+                "deadband": 0.5,
+                "min_interval": "10s"
+              },
+              "name": "Boiler temp",
+              "description": "Outlet temperature after the heat exchanger"
+            },
+            {
+              "id": "run_command",
+              "mode": "raw",
+              "access": "read_write",
+              "address": {
+                "table": "coil",
+                "address": 0,
+                "count": 1
+              }
+            }
+          ]
+        },
+        {
+          "name": "plc-2",
+          "protocol_address": {
+            "transport": "tcp",
+            "host": "192.168.0.11",
+            "port": 502,
+            "unit_id": 1
+          },
+          "points_from": [
+            "acme-meter-v2"
+          ],
+          "point": [
+            {
+              "id": "boiler_temp_raw",
+              "unit": "K"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

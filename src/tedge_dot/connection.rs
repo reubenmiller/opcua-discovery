@@ -89,6 +89,9 @@ pub struct DeviceSettings {
     allow_plaintext_password: bool,
     /// The gateway's application certificate + key, name and URI (secured policies only).
     application: Option<Application>,
+    /// tedge-dot's PKI directory, whose `trusted/certs` decides which servers
+    /// are trusted (secured policies only).
+    pki_dir: Option<PathBuf>,
     /// The device's `type`.
     device_type: Option<String>,
 }
@@ -191,10 +194,13 @@ fn resolve(
         )));
     }
     let identity = identity(&endpoint, base_dir).map_err(device_err)?;
-    let application = if policy == SecurityPolicyArg::None {
-        None
+    let (application, pki_dir) = if policy == SecurityPolicyArg::None {
+        (None, None)
     } else {
-        application(&connection, base_dir)?
+        (
+            application(&connection, base_dir)?,
+            Some(pki_dir(&connection, base_dir)),
+        )
     };
 
     Ok(DeviceSettings {
@@ -210,6 +216,7 @@ fn resolve(
             .allow_plaintext_password
             .unwrap_or(connection.allow_plaintext_password),
         application,
+        pki_dir,
         device_type: table
             .get("type")
             .and_then(toml::Value::as_str)
@@ -404,7 +411,7 @@ fn application(
         (Some(_), None) => return Err("[connection] certificate needs private_key".into()),
         (None, Some(_)) => return Err("[connection] private_key needs certificate".into()),
         (None, None) => {
-            let pki = resolve_path(base_dir, conn.pki_dir.as_deref().unwrap_or(DEFAULT_PKI_DIR));
+            let pki = pki_dir(conn, base_dir);
             let (cert, key) = (pki.join(OWN_CERTIFICATE), pki.join(OWN_PRIVATE_KEY));
             if !cert.is_file() || !key.is_file() {
                 debug!(pki = %pki.display(), "no tedge-dot application certificate; using opcua-scan's own");
@@ -425,6 +432,11 @@ fn application(
         certificate,
         private_key,
     }))
+}
+
+/// The connector's PKI directory: `[connection] pki_dir` or tedge-dot's default.
+fn pki_dir(conn: &Connection, base_dir: Option<&Path>) -> PathBuf {
+    resolve_path(base_dir, conn.pki_dir.as_deref().unwrap_or(DEFAULT_PKI_DIR))
 }
 
 /// `path` unchanged when absolute, joined to `base_dir` when relative.
@@ -473,6 +485,7 @@ impl DeviceSettings {
             args.extras.application_uri = Some(app.uri);
             args.extras.certificate = Some((app.certificate, app.private_key));
         }
+        args.extras.tedge_dot_pki = self.pki_dir;
         args.extras.device_type = self.device_type;
     }
 }
@@ -717,6 +730,7 @@ mod tests {
         assert_eq!(app.uri, "urn:gw:tedge-dot");
         assert_eq!(app.name, DEFAULT_APP_NAME);
         assert_eq!(app.certificate, pki.join(OWN_CERTIFICATE));
+        assert_eq!(s.pki_dir, Some(pki.clone()), "its trust list is used");
 
         // Unsecured: the PKI is not looked at.
         let s = resolve(
@@ -726,6 +740,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.application, None);
+        assert_eq!(s.pki_dir, None);
     }
 
     #[test]

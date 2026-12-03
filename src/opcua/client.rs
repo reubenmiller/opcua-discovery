@@ -3,13 +3,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use opcua::client::{Client, ClientBuilder, IdentityToken, Session};
+use futures::{Stream, TryStreamExt};
+use opcua::client::{Client, ClientBuilder, IdentityToken, Session, SessionPollResult};
 use opcua::crypto::SecurityPolicy;
 use opcua::types::{
-    ApplicationDescription, EndpointDescription, MessageSecurityMode, UserTokenPolicy,
+    ApplicationDescription, EndpointDescription, MessageSecurityMode, StatusCode, UserTokenPolicy,
 };
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use super::pki::StagedPki;
 use crate::cli::{ConnectionArgs, SecurityModeArg, SecurityPolicyArg};
 use crate::error::{Result, ScanError};
 
@@ -28,6 +31,8 @@ pub struct Connection {
     endpoint: String,
     /// The client, retained for discovery (endpoint listing).
     client: Client,
+    /// The staged tedge-dot trust list, kept for the session's lifetime.
+    _pki: Option<StagedPki>,
 }
 
 /// Summary of server metadata gathered during `connect`.
@@ -76,7 +81,7 @@ impl Connection {
                 "using a deprecated security policy (SHA-1)"
             );
         }
-        let client = build_client(args)?;
+        let (client, pki) = build_client(args, policy_arg)?;
         let identity = resolve_identity(args)?;
         let (policy, mode) = (security_policy(policy_arg), security_mode(mode_arg));
 
@@ -102,22 +107,58 @@ impl Connection {
                 reason: e.to_string(),
             })?;
 
-        let handle = event_loop.spawn();
+        let (events, mut attempts) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(drive(event_loop.enter(), events));
 
-        // Wait for the connection, bounded by a sensible timeout so we don't hang.
+        // Wait for the connection, bounded by a sensible timeout so we don't
+        // hang. A refusal that a retry cannot fix (an untrusted certificate,
+        // a rejected identity) fails at once, with the server's reason.
         let connect_timeout = args.timeout.max(Duration::from_secs(5));
-        tokio::select! {
-            res = session.wait_for_connection() => {
-                if !res {
-                    return Err(ScanError::Connect {
-                        endpoint: endpoint.clone(),
-                        reason: "session event loop terminated before connecting".into(),
+        let deadline = tokio::time::Instant::now() + connect_timeout;
+        let mut last_failure = None;
+        let failed = |code| ScanError::Connect {
+            endpoint: endpoint.clone(),
+            reason: failure_reason(code, pki.as_ref(), args),
+        };
+        loop {
+            tokio::select! {
+                attempt = attempts.recv() => match attempt {
+                    Some(Attempt::Connected) => break,
+                    Some(Attempt::Failed(code)) => {
+                        debug!(status = %code, "connect attempt failed");
+                        if is_permanent(code) {
+                            handle.abort();
+                            return Err(failed(code));
+                        }
+                        last_failure = Some(code);
+                    }
+                    ended @ (Some(Attempt::Ended(_)) | None) => {
+                        let code = match ended {
+                            Some(Attempt::Ended(code)) if code.is_bad() => Some(code),
+                            _ => last_failure,
+                        };
+                        return Err(match code {
+                            Some(code) => failed(code),
+                            None => ScanError::Connect {
+                                endpoint: endpoint.clone(),
+                                reason: "session event loop terminated before connecting".into(),
+                            },
+                        });
+                    }
+                },
+                _ = tokio::time::sleep_until(deadline) => {
+                    handle.abort();
+                    return Err(match last_failure {
+                        Some(code) => ScanError::Connect {
+                            endpoint: endpoint.clone(),
+                            reason: format!(
+                                "no session after {connect_timeout:?}; the last attempt failed: {}",
+                                failure_reason(code, pki.as_ref(), args)
+                            ),
+                        },
+                        None => ScanError::ConnectTimeout(connect_timeout),
                     });
                 }
-            }
-            _ = tokio::time::sleep(connect_timeout) => {
-                handle.abort();
-                return Err(ScanError::ConnectTimeout(connect_timeout));
             }
         }
 
@@ -127,6 +168,7 @@ impl Connection {
             event_loop: handle,
             endpoint,
             client,
+            _pki: pki,
         })
     }
 
@@ -190,8 +232,135 @@ impl Connection {
     }
 }
 
-/// Build a configured [`Client`] from connection args.
-fn build_client(args: &ConnectionArgs) -> Result<Client> {
+/// What the session event loop reports while connecting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    Connected,
+    Failed(StatusCode),
+    /// The loop stopped: retries exhausted, or closed.
+    Ended(StatusCode),
+}
+
+/// Run the session event loop, reporting connect attempts to `attempts`.
+/// async-opcua's own `wait_for_connection` never learns why an attempt
+/// failed, and keeps waiting after the retries are exhausted.
+async fn drive(
+    stream: impl Stream<Item = std::result::Result<SessionPollResult, StatusCode>>,
+    attempts: mpsc::UnboundedSender<Attempt>,
+) -> StatusCode {
+    tokio::pin!(stream);
+    loop {
+        let attempt = match stream.try_next().await {
+            Ok(Some(SessionPollResult::Reconnected(_))) => Attempt::Connected,
+            Ok(Some(SessionPollResult::ReconnectFailed(code))) => Attempt::Failed(code),
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                let _ = attempts.send(Attempt::Ended(StatusCode::Good));
+                return StatusCode::Good;
+            }
+            Err(code) => {
+                let _ = attempts.send(Attempt::Ended(code));
+                return code;
+            }
+        };
+        // Nobody listens once the connection is up; that is fine.
+        let _ = attempts.send(attempt);
+    }
+}
+
+/// A connect failure that retrying does not fix.
+fn is_permanent(code: StatusCode) -> bool {
+    let name = code.sub_code().name();
+    name.starts_with("BadCertificate")
+        || matches!(
+            name,
+            "BadSecurityChecksFailed"
+                | "BadSecurityPolicyRejected"
+                | "BadIdentityTokenInvalid"
+                | "BadIdentityTokenRejected"
+                | "BadUserAccessDenied"
+        )
+}
+
+/// Why a connect attempt failed, with what to do about it.
+fn failure_reason(code: StatusCode, pki: Option<&StagedPki>, args: &ConnectionArgs) -> String {
+    let name = code.sub_code().name();
+    if let Some(cert) = pki.and_then(StagedPki::rejected) {
+        let subject = cert
+            .common_name
+            .map(|cn| format!("CN={cn}, "))
+            .unwrap_or_default();
+        let short = &cert.thumbprint[..cert.thumbprint.len().min(8)];
+        let source = pki
+            .map(StagedPki::source)
+            .unwrap_or(std::path::Path::new(""));
+        return format!(
+            "the server certificate is not trusted ({name}; {subject}thumbprint {}); \
+             trust it with `tedge-dot pki trust {short}`. opcua-scan reads {}/trusted/certs \
+             and accepts only certificates pinned there, not ones issued by a trusted CA",
+            cert.thumbprint,
+            source.display()
+        );
+    }
+    match name {
+        "BadCertificateUntrusted" => format!(
+            "the server certificate is not trusted ({name}); move it from the PKI \
+             directory's rejected/ to trusted/, or pass --trust-server (insecure)"
+        ),
+        "BadSecurityChecksFailed" => {
+            let whose = match &args.extras.certificate {
+                Some((cert, _)) => format!("the certificate {}", cert.display()),
+                None => "opcua-scan's application certificate".to_string(),
+            };
+            format!(
+                "the server rejected the connection ({name}); it most likely does not \
+                 trust {whose}: have the server's administrator trust it"
+            )
+        }
+        "BadIdentityTokenInvalid" | "BadIdentityTokenRejected" | "BadUserAccessDenied" => {
+            format!("the server refused the user identity ({name})")
+        }
+        _ => format!("{name}: {}", code.sub_code().description()),
+    }
+}
+
+/// The staged trust list for a tedge-dot PKI, unless `--pki-dir` names
+/// another directory. Unsecured sessions validate no certificate.
+fn stage_pki(args: &ConnectionArgs, policy: SecurityPolicyArg) -> Result<Option<StagedPki>> {
+    let Some(tedge) = &args.extras.tedge_dot_pki else {
+        return Ok(None);
+    };
+    if policy == SecurityPolicyArg::None {
+        return Ok(None);
+    }
+    if let Some(dir) = &args.pki_dir {
+        let same = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        if same(dir) != same(tedge) {
+            debug!(pki = %dir.display(), "--pki-dir differs from tedge-dot's; using it as is");
+            return Ok(None);
+        }
+    }
+    let pki = StagedPki::stage(tedge)?;
+    info!(
+        pki = %tedge.display(),
+        trusted = pki.trusted(),
+        "using tedge-dot's trusted server certificates"
+    );
+    if args.extras.certificate.is_none() {
+        warn!(
+            pki = %tedge.display(),
+            "no tedge-dot application certificate; the scan presents a temporary one the server does not know"
+        );
+    }
+    Ok(Some(pki))
+}
+
+/// Build a configured [`Client`] from connection args, with the staged
+/// tedge-dot trust list it uses (kept alive as long as the client).
+fn build_client(
+    args: &ConnectionArgs,
+    policy: SecurityPolicyArg,
+) -> Result<(Client, Option<StagedPki>)> {
     let extras = &args.extras;
     let mut builder = ClientBuilder::new()
         .application_name(extras.application_name.as_deref().unwrap_or(APP_NAME))
@@ -202,7 +371,10 @@ fn build_client(args: &ConnectionArgs) -> Result<Client> {
         .create_sample_keypair(true)
         .trust_server_certs(args.trust_server);
 
-    if let Some(dir) = &args.pki_dir {
+    let pki = stage_pki(args, policy)?;
+    if let Some(staged) = &pki {
+        builder = builder.pki_dir(staged.path());
+    } else if let Some(dir) = &args.pki_dir {
         builder = builder.pki_dir(dir.clone());
     }
 
@@ -222,9 +394,10 @@ fn build_client(args: &ConnectionArgs) -> Result<Client> {
         warn!("--trust-server enabled: server certificates are trusted automatically (insecure)");
     }
 
-    builder
+    let client = builder
         .client()
-        .map_err(|errs| ScanError::ClientBuild(errs.join("; ")))
+        .map_err(|errs| ScanError::ClientBuild(errs.join("; ")))?;
+    Ok((client, pki))
 }
 
 /// Resolve the identity token from the connection args, never logging secrets.

@@ -5,7 +5,7 @@
 //! queue, DFS from the back. Results are streamed to the caller over a channel
 //! so memory stays low even on very large servers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -47,7 +47,37 @@ pub struct ScanConfig {
     pub retry: u32,
     /// Whether to read current values for matched variable nodes.
     pub preview_values: bool,
+    /// Tree scan: also emit the nodes that do not pass the filters (marked
+    /// [`NodeRecord::tree_only`]), set [`NodeRecord::parent`] on every record,
+    /// and record where the scan stopped below a node
+    /// ([`Engine::truncations`]). For the tedge-dot namespace file.
+    pub tree: bool,
 }
+
+/// Why the scan did not browse (all) children of a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Truncation {
+    /// The depth limit stopped the scan above the node's children.
+    Depth,
+    /// The node has more children than `max_children`.
+    MaxChildren,
+    /// Browsing the node failed.
+    Error,
+}
+
+impl Truncation {
+    /// The name used in the namespace file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Truncation::Depth => "depth",
+            Truncation::MaxChildren => "max_children",
+            Truncation::Error => "error",
+        }
+    }
+}
+
+/// Truncated nodes of a tree scan, by node id.
+pub type Truncations = Arc<StdMutex<HashMap<NodeId, Truncation>>>;
 
 /// A node queued for expansion.
 #[derive(Debug, Clone)]
@@ -75,6 +105,7 @@ pub struct Engine {
     namespaces: Arc<NamespaceTable>,
     stats: Arc<ScanStats>,
     cancel: Arc<AtomicBool>,
+    truncations: Truncations,
 }
 
 impl Engine {
@@ -93,7 +124,14 @@ impl Engine {
             namespaces,
             stats: Arc::new(ScanStats::new()),
             cancel,
+            truncations: Truncations::default(),
         }
+    }
+
+    /// Where a tree scan stopped below a node (filled only when
+    /// [`ScanConfig::tree`] is set; read it after [`Engine::run`]).
+    pub fn truncations(&self) -> Truncations {
+        self.truncations.clone()
     }
 
     /// Shared statistics handle (for progress reporting).
@@ -132,6 +170,7 @@ impl Engine {
                 stats: self.stats.clone(),
                 shared: shared.clone(),
                 sink: sink.clone(),
+                truncations: self.truncations.clone(),
             };
             handles.push(tokio::spawn(async move { worker.run().await }));
         }
@@ -153,9 +192,21 @@ struct Worker {
     stats: Arc<ScanStats>,
     shared: Arc<Shared>,
     sink: mpsc::Sender<NodeRecord>,
+    truncations: Truncations,
 }
 
 impl Worker {
+    /// Record a truncation (tree scans only).
+    fn truncate(&self, node_id: &NodeId, why: Truncation) {
+        if self.config.tree {
+            self.truncations
+                .lock()
+                .unwrap()
+                .entry(node_id.clone())
+                .or_insert(why);
+        }
+    }
+
     async fn run(self) {
         loop {
             if self.shared.cancel.load(Ordering::Relaxed) {
@@ -211,12 +262,14 @@ impl Worker {
             Err(status) => {
                 debug!(node = %pending.node_id, %status, "browse failed; continuing");
                 self.stats.inc_errors();
+                self.truncate(&pending.node_id, Truncation::Error);
                 return;
             }
         };
 
         if truncated {
             self.stats.inc_truncated();
+            self.truncate(&pending.node_id, Truncation::MaxChildren);
         }
         self.stats.add_visited(refs.len() as u64);
 
@@ -245,19 +298,26 @@ impl Worker {
                 continue;
             }
 
-            // Emit if the path is included and attribute predicates pass.
-            if decision.path_included
+            // Emit if the path is included and attribute predicates pass; a
+            // tree scan emits the other nodes too, marked tree-only.
+            let matched = decision.path_included
                 && self
                     .filters
-                    .attributes_match(&node_id, &attr, &self.namespaces)
-            {
-                let record = self
+                    .attributes_match(&node_id, &attr, &self.namespaces);
+            if matched || self.config.tree {
+                let mut record = self
                     .build_record(&reference, &node_id, &path, &attr, &pending.node_id)
                     .await;
-                if crate::filters::is_subscribable(&attr) {
-                    self.stats.inc_subscribable();
+                if matched {
+                    if crate::filters::is_subscribable(&attr) {
+                        self.stats.inc_subscribable();
+                    }
+                    self.stats.inc_matched();
                 }
-                self.stats.inc_matched();
+                if self.config.tree {
+                    record.parent = Some(pending.node_id.to_string());
+                    record.tree_only = !matched;
+                }
                 if self.sink.send(record).await.is_err() {
                     // Receiver dropped: stop work.
                     self.shared.cancel.store(true, Ordering::Relaxed);
@@ -273,6 +333,14 @@ impl Worker {
                     path,
                     depth: child_depth,
                 });
+            } else if decision.descend
+                && matches!(
+                    reference.node_class,
+                    opcua::types::NodeClass::Object | opcua::types::NodeClass::View
+                )
+            {
+                // Only the depth limit keeps this object's children out.
+                self.truncate(&node_id, Truncation::Depth);
             }
         }
         self.shared.notify.notify_waiters();
@@ -312,6 +380,8 @@ impl Worker {
             description: attr.description.clone(),
             parent_node_id: (reference.node_class == opcua::types::NodeClass::Method)
                 .then(|| parent.to_string()),
+            parent: None,
+            tree_only: false,
         };
 
         if self.config.preview_values
